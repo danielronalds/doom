@@ -1,0 +1,240 @@
+#+title: Vinyl
+
+Stream YouTube audio using yt-dlp and mpv, controlled from Emacs.
+
+* Setup
+Enable =vinyl= under =:private= in =$DOOMDIR/init.el=, run =doom sync=,
+and restart Emacs.  No additional Emacs packages are required.
+
+Requires =mpv=, =yt-dlp=, =mkfifo=, and =python3= on Emacs's =exec-path=.
+Completed cache hits require only mpv; the Python helper uses only its standard
+library, so no additional Python packages are needed.
+For yt-dlp: =uv tool install "yt-dlp[default]"=.
+
+* Commands
+- =M-x vinyl/menu= opens a playback popup with track information and controls
+  on the left and an ASCII record on the right.  Also bound to =SPC v v=.
+- =M-x vinyl/play= plays the link at point, replacing the current track.
+  Supports plain URLs, named Org/Markdown links, and rendered EWW links.
+  Prompts if there is no HTTP(S) link at point; =C-u M-x vinyl/play= always
+  prompts, with the link at point prefilled when available.
+- =M-x vinyl/recent= opens a searchable picker of completed and resumable
+  partial tracks in the cache, sorted by most recently played first.
+- =M-x vinyl/skip= prompts for a signed duration: =1h 35m= forward,
+  =-32m 30s= backward.  One leading sign applies to the whole duration.
+  Units =h/m/s= are case-insensitive, spaces are optional, and decimals
+  work (=1.5m= means 90 seconds).  Bare numbers mean seconds.  Mixed signs,
+  duplicate units, unknown text, and colon notation are rejected.
+  With no active track it errors before prompting.  Lisp callers pass a
+  string, e.g. =(vinyl/skip "-2m 30s")=.
+- =M-x vinyl/toggle-pause= toggles the current track between playing and paused.
+- =M-x vinyl/pause= pauses the current track (idempotently).
+- =M-x vinyl/resume= resumes the current track (idempotently).
+- =M-x vinyl/stop= closes mpv and stops its downloader/relay, clearing the
+  modeline.  Cached audio and resumable partial downloads are kept unless
+  the track was marked for removal.  Safe to call when nothing is playing.
+- =M-x vinyl/cache-clear= confirms before deleting inactive cached tracks,
+  including partial downloads.  Active tracks are kept.
+- =M-x vinyl/cache-remove-current= marks the current track for deletion when
+  playback stops or is replaced, without interrupting playback.
+
+Pause, resume, and skip report an error if nothing is playing.  While mpv's
+control socket is starting they ask you to try again shortly.  Download and
+playback diagnostics are appended to the =*vinyl*= buffer.  Replacing a track,
+playback ending, or exiting Emacs stops its processes and removes its FIFO
+and socket.  Download completion alone does not stop cached playback.
+
+* Keybindings
+Under the leader =v= (vinyl) prefix:
+
+| Binding        | Command          |
+|----------------+------------------|
+| =SPC v v=      | =vinyl/menu=     |
+| =SPC v p=      | =vinyl/play=     |
+| =SPC v s=      | =vinyl/skip=     |
+| =SPC v SPC=    | =vinyl/toggle-pause= |
+| =SPC v r=      | =vinyl/recent=   |
+| =SPC v x=      | =vinyl/stop=     |
+| =SPC v c c=    | =vinyl/cache-clear= |
+| =SPC v c r=    | =vinyl/cache-remove-current= |
+
+Use =C-u SPC v p= to force the URL prompt even when point is on a link.
+
+* Playback menu
+=SPC v v= opens (or focuses) a read-only popup.  The left side shows the
+current title, artist/channel when available, playback state, elapsed/total
+time, and a progress bar.  The ASCII record on the right is inspired by the
+terminal animation in =comma-scripts/test.py=.  A top-down tonearm pivots
+from the upper right: it swings onto the record and lowers its stylus
+(=[v]=) while playing.  Pausing holds the arm in place for one second,
+then lifts (=[^]=) and parks it.  The record keeps spinning through the
+wait and return sweep, then spins for one more second after the arm parks.
+Resuming during that wait cancels the lift.  Loading or stopping parks it
+without the wait.  The arm movement itself takes roughly half a second and stays within
+the existing animation area.  Long titles and artist
+names scroll within a shorter viewport, pausing briefly at each end and
+showing =...= during the initial hold.  The popup uses a fixed-pitch font;
+on graphical frames it also clips by actual glyph pixel widths and anchors
+the record at a fixed pixel position.  This keeps styled Unicode titles and
+fallback fonts from shifting the animation, even in narrower windows.  Open the menu before
+playing anything to see a static record and =No track playing=.
+
+The record uses muted grooves and rim, neutral highlights and tonearm, and
+a single theme accent on its center label.  Track headings and shortcut keys
+use theme-aware accents; playing shares the center label's accent color,
+while paused/loading uses the theme's warning color.  The progress bar and
+track title are plain white; the position dot matches the center label.
+Accents follow the active
+theme, including theme changes while open.  Colors can be customized through
+the =vinyl-menu-*= faces (=M-x customize-face=).
+
+Inside the popup, keys work directly, including when Evil is enabled:
+
+| Key         | Action                         |
+|-------------+--------------------------------|
+| =SPC=       | Toggle pause                   |
+| =<left>=    | Seek backward 10 seconds       |
+| =<right>=   | Seek forward 10 seconds        |
+| =s=         | Prompt for a signed duration   |
+| =r=         | Pick a recent cached track     |
+| =x=         | Stop playback                  |
+| =q=         | Close menu, leave audio playing |
+
+Position and duration come from the existing mpv IPC connection.  Opening
+the menu also upgrades progress subscriptions for already-running players
+after a module reload, without restarting playback.  Unknown
+times show =--:--= and an unfilled bar.  Once known, progress is retained
+through temporary unavailable mpv values during pause/resume or buffering;
+stopping or replacing the track clears it.  Seeking while streaming still has
+mpv's memory-cache limitations; the bar describes the full track, not the
+currently seekable range.  Older cache entries may not have artist/channel
+metadata; that line is left blank rather than making a network request.
+
+Set =vinyl-menu-frame-rate= to change the animation's target FPS (default 10):
+#+begin_src emacs-lisp
+(setq vinyl-menu-frame-rate 10)
+#+end_src
+Use a positive integer, then close and reopen the menu.  Record speed,
+tonearm movement, and pause delays stay the same regardless of FPS.
+
+The redraw timer runs only while the menu is visible and reads cached state
+only: no file reads, network requests, or subprocesses per frame.  Closing
+or killing the menu cancels the timer; reopening starts it again.  Allow
+roughly 70 columns of window width for the side-by-side layout.
+
+* Recent-track picker
+=SPC v r= uses Emacs's =completing-read= with your configured completion
+frontend/styles, including Doom's Vertico + Orderless.  It does not impose
+a separate matching algorithm or require another package.  Newest tracks
+stay first rather than being alphabetically reordered.
+
+Candidates show their title and cache/video ID (so duplicate titles remain
+independently selectable).  Missing titles fall back to the ID.  Annotations
+show =cached= or =partial= and a human-readable last-played time.  The picker
+reads local metadata only; missing audio, corrupt entries, and partial files
+without enough information to resume are skipped.
+
+Selecting calls =vinyl/play=: completed tracks play locally, partial tracks
+resume downloading, and the last-played timestamp is updated.  Cancelling
+leaves playback untouched.  If the cache is empty or the selected entry has
+been removed while picking, Vinyl reports an error without stopping playback.
+
+=vinyl/resume= remains available through =M-x=; =SPC v SPC= toggles play/pause.
+
+* Now playing
+The right-hand miscellaneous-info area of Doom's modeline shows
+a headphones icon and =Playing: TITLE= (or =Loading= / =Paused=).  It disappears when playback
+ends or fails.  Hover over it for the full title and URL.
+
+Titles are fetched by the existing yt-dlp process into a separate metadata
+file, never mixed into the audio stream.  Pause state comes from mpv's IPC
+notifications; modeline redisplay performs no network or file I/O.
+
+Set =vinyl-mode-line-title-width= to change the title's maximum display width
+(default 40 columns).  Until the title arrives, the URL is shown instead.
+
+* Persistent cache
+Audio is stored under =~/.cache/vinyl/= (or =$XDG_CACHE_HOME/vinyl/=),
+customizable through =vinyl-cache-directory=.  For example:
+#+begin_example
+youtube/JA8rNFTpIdo/
+  audio           # completed audio, original format (no conversion)
+  metadata.json   # title, URL, format, completion flag, size, last-played time
+  source.json     # minimal metadata from yt-dlp
+#+end_example
+
+YouTube watch, short, embed, music, and share URLs are keyed by video ID.
+Tracking and timestamp parameters do not cause duplicate downloads.  As
+before, URL timestamps are not interpreted as starting positions.  Other
+HTTP URLs supported by yt-dlp use a hash of the URL instead.
+
+Completed entries play directly from disk, including offline and across
+Emacs restarts, with full seeking.  Cache hits do not invoke yt-dlp, Python,
+or the network.  Completion requires successful download exit, final-file
+rename, and an atomic metadata commit; a partial file is never a cache hit.
+
+Interrupted downloads retain =audio.part=.  The next play starts from the
+beginning of that track while yt-dlp resumes downloading where supported,
+using the previously selected format.  Downloaded audio is not converted.
+If a saved format becomes unavailable, clear that entry and retry.
+
+The default limit is 5 GiB (=vinyl-cache-max-bytes=).  Least recently played
+inactive entries are evicted first, including partial downloads.  Locks
+protect tracks in use by this or another Emacs.  Eviction runs at playback
+startup, download completion, and cleanup.  An active download/track may
+temporarily exceed the budget; it becomes eligible when stopped.
+
+Live and upcoming streams are currently rejected rather than recorded
+indefinitely.  This cache is intended for finite videos.
+
+* Streaming and seeking
+On a cache miss, yt-dlp writes a resumable file using 1 MiB HTTP chunks.  A
+small Python helper follows the growing file into a private FIFO immediately;
+mpv does not wait for the full download.  Emacs owns the player, downloader,
+and relay separately and stops all three on replacement or exit.  No audio
+passes through Emacs process filters, and no shell commands are constructed.
+mpv's normal config and shell aliases are not loaded.
+
+While streaming, seeks are limited to audio that has already arrived and is
+still in mpv's memory cache.  Up to 256 MiB is retained in each direction;
+adjust =vinyl-cache-megabytes= for long tracks.  Playing a completed entry
+again uses the local file instead, with unrestricted local-file seeking.
+
+=vinyl-ytdlp-arguments= defaults to:
+#+begin_src emacs-lisp
+'("--compat-options" "no-certifi" "--http-chunk-size" "1M")
+#+end_src
+This uses system CA certificates (without disabling verification), matching
+this machine's HTTPS certificate setup.  Customize =vinyl-mpv-program=,
+=vinyl-ytdlp-program=, =vinyl-python-program=, or =vinyl-mpv-arguments= if needed.
+Vinyl ignores yt-dlp's user config to keep its download format, output paths,
+and process lifecycle predictable; use =vinyl-ytdlp-arguments= for extra options.
+
+* WSLg audio workaround
+When =PULSE_SERVER= points into =/mnt/wslg/=, Vinyl defaults
+=vinyl-wslg-keep-audio-open= to non-nil.  It selects PulseAudio and passes
+=--audio-stream-silence=yes= to mpv: pausing freezes the track but keeps the
+audio output running with silence, rather than stopping/restarting it.
+This is a workaround for suspected WSLg PulseAudio pause/resume hangs, not
+a confirmed fix for every audio-server failure.
+
+mpv warns that this option changes synchronization and underrun behavior,
+so it is not enabled by default outside WSLg.  To disable it:
+#+begin_src emacs-lisp
+(setq vinyl-wslg-keep-audio-open nil)
+#+end_src
+User =vinyl-mpv-arguments= are applied after the workaround flags and can
+override them.  Reload Vinyl and start a new track for changes to apply;
+already-running players are unaffected.  Tests use null audio output, not
+the live PulseAudio server.
+
+* Tests
+From this directory:
+#+begin_src sh
+emacs -Q --batch -l vinyl.el -l tests.el -f ert-run-tests-batch-and-exit
+#+end_src
+The integration tests use ffmpeg to generate local audio, a resumable fake
+yt-dlp, isolated temporary caches, and mpv's null audio output.  They cover
+immediate streaming, controls, cache hits without a downloader, normalization,
+partial-download resumption, LRU eviction, locks, removal, and cleanup.  They
+need no network or audio device.
