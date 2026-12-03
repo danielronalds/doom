@@ -1,0 +1,29 @@
+#+title: Daedalus
+
+A Treemacs-style left sidebar for monitoring and jumping between active =agent-shell= sessions across Projectile projects.
+
+* Commands
+
+- =daedalus/open= :: Open the sidebar in the current workspace and focus it.
+- =daedalus/close= :: Close the sidebar in the current workspace.
+- =daedalus/toggle= :: Toggle the sidebar in the current workspace (=SPC a d=).
+- =daedalus/new= :: Prompt for a Projectile project and agent config to launch a new session (=SPC a n=).
+- =daedalus/restore= :: Search and resume any inactive saved session from history (=SPC a R=).
+
+* Sidebar Keybindings
+
+| Key           | Action                                                                   |
+|---------------+--------------------------------------------------------------------------|
+| =j= / =k=     | Move to the next / previous agent block                                  |
+| =gg= / =G=    | Jump to the first / last agent block                                     |
+| =RET=         | Open active =agent-shell= buffer, or resume a Recent session             |
+| =o=           | Switch to (or create, opening Magit) the Doom workspace for the project  |
+| =r=           | Rename / nickname the session (persisted by ACP session ID)              |
+| =R=           | Restore any saved session from full history (=daedalus/restore=)         |
+| =u=           | Toggle unread status on an active session                                |
+| =x=           | Interrupt a busy or blocked active agent                                 |
+| =d=           | Kill active =agent-shell= buffer, or forget a Recent session             |
+| =n=           | Start a new =agent-shell= session (=daedalus/new=)                       |
+| =s=           | Cycle block sort order (=created= → =status= → =project=)                |
+| =TAB=         | Collapse or expand the Recent sessions section                           |
+| =gr=          | Manually refresh the sidebar                                             |

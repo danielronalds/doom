@@ -200,6 +200,7 @@
        (agent-shell +pi +claude) ; ACP agents in an Emacs shell
        github-dashboard        ; open GitHub PRs and assigned issues
        vinyl                   ; stream YouTube audio with mpv
+       daedalus                ; sidebar dashboard for agent-shell sessions
 
        :config
        ;;literate
