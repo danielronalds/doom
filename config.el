@@ -9,8 +9,24 @@
 
 ;;(setq doom-theme 'doom-one)
 ;;(setq doom-theme 'doom-tokyo-night)
-(setq doom-theme 'catppuccin)
-(setq catppuccin-flavor 'frappe)
+(setq doom-theme 'doom-gruvbox)
+;;(setq doom-theme 'catppuccin)
+;;(setq catppuccin-flavor 'frappe)
+
+;; Command remapping covers key bindings, but not M-x load-theme.  Use Consult
+;; there too: it previews candidates and disables the old theme before switching.
+;; Keep noninteractive calls (including Consult's own loader) unchanged.
+(defadvice! danielr/load-theme-preview-a (fn &rest args)
+  "Use Consult for interactive theme changes; otherwise call FN with ARGS."
+  :around #'load-theme
+  (interactive)
+  (if (called-interactively-p 'any)
+      (call-interactively #'consult-theme)
+    (apply fn args)))
+
+(after! consult
+  (consult-customize consult-theme
+                     :preview-key '(:debounce 0.2 any)))
 
 (setq display-line-numbers-type 'relative)
 
