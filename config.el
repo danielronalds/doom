@@ -42,6 +42,16 @@
       explicit-shell-file-name shell-file-name)
 (setenv "SHELL" shell-file-name)
 
+(defun danielr/ghostel-new ()
+  "Create a fresh Ghostel terminal in the current window."
+  (interactive)
+  (let ((display-buffer-overriding-action
+         '((display-buffer-same-window))))
+    (ghostel '(4))))
+
+(map! :leader
+      :desc "New Ghostel here" "o T" #'danielr/ghostel-new)
+
 ;;  _____ _____ _____
 ;; |  __ \_   _|_   _|
 ;; | |  \/ | |   | |
@@ -51,7 +61,14 @@
 
 (load! "github-dashboard")
 
+;; Set before Magit defines its diff faces, so syntax colors can show through.
+(setq magit-diff-specify-hunk-foreground nil)
+
 (after! magit
+  ;; Use Emacs language modes and the active theme to highlight diff contents.
+  (setq magit-diff-fontify-hunk 'all
+        magit-diff-refine-hunk 'all
+        magit-diff-use-indicator-faces t)
   (magit-add-section-hook 'magit-status-sections-hook
                           #'magit-insert-worktrees
                           nil t))
@@ -129,6 +146,7 @@
 ;;            |___/
 
 (setq org-directory "~/org/")
+(setq org-agenda-files (directory-files-recursively org-directory "\\.org$"))
 
 (use-package! org-superstar
   :after org
@@ -150,6 +168,23 @@
   (let ((private-feeds (expand-file-name "elfeed-feeds.el" doom-private-dir)))
     (when (file-exists-p private-feeds)
       (load private-feeds))))
+
+;;  _____ _    _  _    _
+;; |  ___| |  | || |  | |
+;; | |__ | |  | || |  | |
+;; |  __|| |/\| || |/\| |
+;; | |___\  /\  /\  /\  /
+;; \____/ \/  \/  \/  \/
+
+;; Open rbtg.ghe.com links externally and other web links in EWW.
+;; Use & in EWW for an external browser.
+(setq browse-url-browser-function #'eww-browse-url)
+
+(after! browse-url
+  (add-to-list 'browse-url-handlers
+               '("\\`https?://rbtg\\.ghe\\.com\\(?:[/:?#]\\|\\'\\)" . browse-url-default-browser)))
+
+(set-popup-rule! "^\\*eww" :size 0.6 :side 'bottom :select t)
 
 ;; ___  ________ _____ _____
 ;; |  \/  |_   _/  ___/  __ \
