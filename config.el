@@ -59,7 +59,6 @@
 ;; | |_\ \_| |_  | |
 ;;  \____/\___/  \_/
 
-(load! "github-dashboard")
 
 ;; Set before Magit defines its diff faces, so syntax colors can show through.
 (setq magit-diff-specify-hunk-foreground nil)

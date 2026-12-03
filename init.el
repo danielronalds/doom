@@ -198,6 +198,7 @@
 
        :private
        (agent-shell +pi +claude) ; ACP agents in an Emacs shell
+       github-dashboard        ; open GitHub PRs and assigned issues
 
        :config
        ;;literate

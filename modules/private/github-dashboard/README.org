@@ -1,0 +1,62 @@
+#+title: GitHub Dashboard Readme
+* GitHub Dashboard
+
+** Summary
+
+A dashboard with sections for your authored open GitHub pull requests,
+open pull requests requesting your review, and assigned open issues.
+Both pull request sections show review, CI, and mergeability status.
+Descriptions can be expanded inline.
+
+** Setup
+
+Enable the module in =init.el=:
+
+#+begin_src elisp
+:private
+github-dashboard
+#+end_src
+
+Install [[https://cli.github.com/][GitHub CLI]] and ensure =gh= is available on Emacs's executable path.
+Authenticate before opening the dashboard:
+
+#+begin_src bash
+gh auth login
+gh auth status
+#+end_src
+
+Run =doom doctor= to check whether =gh= is available. Authentication is checked
+by GitHub CLI when the dashboard fetches data; fetch failures appear in the
+buffer. Expanding HTML descriptions requires Emacs built with libxml2 support.
+
+** Usage
+
+Run =M-x github/dashboard= or =SPC g h= to open the dashboard in the current
+window. Data is fetched on first load. After quitting with =q=, reopening
+shows the existing buffer immediately, preserving your position and expanded
+descriptions and section folds. Press =r= to fetch fresh data. Killing the buffer clears the
+cached data; opening it again fetches anew. If the initial fetch fails,
+reopening retries it.
+
+| Key     | Action                                      |
+|---------+---------------------------------------------|
+| =RET=   | Open the item in a browser                   |
+| =j=     | Next heading, item, or description line      |
+| =k=     | Previous heading, item, or description line  |
+| =C-u=   | Move five items up                          |
+| =C-d=   | Move five items down                        |
+| =TAB=   | Fold a section or toggle an item's description |
+| =yy=    | Copy the item URL to the kill ring/clipboard |
+| =yt=    | Copy the full item title to the kill ring/clipboard |
+| =yi=    | Copy the item ID, including =#=, to the kill ring/clipboard |
+| =r=     | Refresh data                                |
+| =q=     | Quit the dashboard window                   |
+
+Navigation stops on section headings but skips table headers. On a heading,
+=TAB= folds or unfolds the section. Folding a section preserves its expanded
+descriptions for when it is
+unfolded again. Within an expanded description, =TAB= collapses it and returns
+point to its owning PR or issue row.
+=C-u= and =C-d= count only visible item rows, skipping headings and descriptions.
+Refreshing with =r= collapses all descriptions, preserves section folds, and
+returns point to the first section heading when the new data arrives.
