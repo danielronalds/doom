@@ -22,6 +22,8 @@
     "d" #'daedalus-kill-agent
     "n" #'daedalus/new
     "s" #'daedalus-cycle-sort
+    "/" #'daedalus-filter
+    (kbd "<escape>") #'daedalus-clear-filter
     (kbd "TAB") #'daedalus-toggle-recent
     (kbd "<tab>") #'daedalus-toggle-recent
     "gr" #'daedalus-refresh

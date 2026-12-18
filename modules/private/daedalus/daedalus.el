@@ -261,6 +261,9 @@ Each entry has the form (SESSION-ID . ALIST), loaded from
 (defvar daedalus--recent-collapsed nil
   "When non-nil, collapse the Recent sessions section in the sidebar.")
 
+(defvar daedalus--filter nil
+  "Active filter query string for the Daedalus sidebar, or nil.")
+
 (defvar daedalus--last-agent-buffer nil
   "Most recently focused `agent-shell' buffer, used to select its card.")
 
@@ -1047,10 +1050,44 @@ to an interactive session picker or creating a blank session."
       ""
     (truncate-string-to-width (or str "") max-width nil nil "…")))
 
-(defun daedalus--insert-header (count width)
-  "Insert the Daedalus top bar for COUNT sessions within WIDTH columns."
+(defun daedalus--entry-matches-filter-p (entry query)
+  "Return non-nil if ENTRY matches space-separated case-insensitive QUERY."
+  (if (or (null query) (string-empty-p (string-trim query)))
+      t
+    (let* ((tokens (split-string (downcase (string-trim query)) "[ \t]+" t))
+           (status (plist-get entry :status))
+           (haystack
+            (downcase
+             (mapconcat
+              #'identity
+              (delq nil
+                    (list (plist-get entry :display-name)
+                          (plist-get entry :nickname)
+                          (plist-get entry :agent-name)
+                          (plist-get entry :agent)
+                          (plist-get entry :model)
+                          (plist-get entry :project-name)
+                          (and status (symbol-name status))))
+              " "))))
+      (cl-every (lambda (tok) (string-match-p (regexp-quote tok) haystack))
+                tokens))))
+
+(defun daedalus--filter-entries (entries query)
+  "Return subset of ENTRIES matching QUERY."
+  (if (or (null query) (string-empty-p (string-trim query)))
+      entries
+    (seq-filter (lambda (e) (daedalus--entry-matches-filter-p e query))
+                entries)))
+
+(defun daedalus--insert-header (count width &optional total-count)
+  "Insert the Daedalus top bar for COUNT sessions within WIDTH columns.
+When TOTAL-COUNT is non-nil and a filter is active, show COUNT/TOTAL-COUNT."
   (let* ((title (propertize "DAEDALUS" 'face 'daedalus-header))
-         (badge (propertize (format " (%d)" count) 'face 'shadow))
+         (badge (propertize
+                 (if (and total-count daedalus--filter)
+                     (format " (%d/%d)" count total-count)
+                   (format " (%d)" count))
+                 'face 'shadow))
          (sort-text (format "%s %s" (daedalus--icon-sort) (daedalus--sort-label)))
          (sort-btn (propertize
                     (concat "[" sort-text "]")
@@ -1063,7 +1100,30 @@ to an interactive session picker or creating a blank session."
          (left (concat " " title badge))
          (gap (max 1 (- width (string-width left) (string-width sort-btn) 1))))
     (insert left (make-string gap ?\s) sort-btn "\n")
-    (insert (propertize (make-string width ?─) 'face 'daedalus-separator) "\n")))
+    (insert (propertize (make-string width ?─) 'face 'daedalus-separator) "\n")
+    (when (and daedalus--filter (not (string-empty-p daedalus--filter)))
+      (let* ((clear-km (let ((m (make-sparse-keymap)))
+                         (define-key m [mouse-1] #'daedalus-clear-filter)
+                         m))
+             (edit-km (let ((m (make-sparse-keymap)))
+                        (define-key m [mouse-1] #'daedalus-filter)
+                        m))
+             (clear-btn (propertize "[×]"
+                                    'face 'daedalus-header-button
+                                    'mouse-face 'highlight
+                                    'help-echo "Click or press `ESC' to clear filter"
+                                    'keymap clear-km))
+             (prefix (propertize " / " 'face 'daedalus-header-button))
+             (avail (max 4 (- width (string-width prefix) (string-width clear-btn) 2)))
+             (query-str (propertize (daedalus--truncate daedalus--filter avail)
+                                    'face 'daedalus-agent-name
+                                    'mouse-face 'highlight
+                                    'help-echo "Click or press `/' to edit filter"
+                                    'keymap edit-km))
+             (fgap (max 1 (- width (string-width prefix)
+                             (string-width query-str) (string-width clear-btn) 1))))
+        (insert prefix query-str (make-string fgap ?\s) clear-btn "\n")
+        (insert (propertize (make-string width ?─) 'face 'daedalus-separator) "\n")))))
 
 (defun daedalus--format-relative-time (iso-str)
   "Return a short relative time label (e.g. `5m', `2h', `3d') for ISO-STR."
@@ -1149,9 +1209,11 @@ to an interactive session picker or creating a blank session."
                         'face 'daedalus-separator)
             "\n")))
 
-(defun daedalus--insert-recent-header (count width)
-  "Insert the collapsible Recent section header for COUNT items in WIDTH cols."
-  (let* ((arrow (if daedalus--recent-collapsed "▸" "▾"))
+(defun daedalus--insert-recent-header (count width &optional expanded)
+  "Insert the collapsible Recent section header for COUNT items in WIDTH cols.
+When EXPANDED is non-nil, show the expanded arrow regardless of
+`daedalus--recent-collapsed'."
+  (let* ((arrow (if (and daedalus--recent-collapsed (not expanded)) "▸" "▾"))
          (label (format " %s RECENT (%d)" arrow count))
          (km (let ((m (make-sparse-keymap)))
                (define-key m [mouse-1] #'daedalus-toggle-recent)
@@ -1223,25 +1285,42 @@ to an interactive session picker or creating a blank session."
                         'face 'daedalus-separator)
             "\n")))
 
-(defun daedalus--insert-empty (width)
-  "Insert the empty state message formatted for WIDTH."
+(defun daedalus--insert-empty (width &optional filtering)
+  "Insert the empty state message formatted for WIDTH.
+When FILTERING is non-nil, show a filter-specific empty message."
   (insert "\n")
-  (insert "  " (propertize "No active agents" 'face 'daedalus-empty) "\n\n")
-  (insert "  "
-          (propertize "Press " 'face 'shadow)
-          (propertize "n" 'face 'daedalus-header-button)
-          (propertize " to start a new session" 'face 'shadow)
-          "\n")
-  (insert "  "
-          (propertize "in a Projectile project." 'face 'shadow)
-          "\n")
+  (if filtering
+      (progn
+        (insert "  " (propertize "No matching sessions" 'face 'daedalus-empty) "\n\n")
+        (insert "  "
+                (propertize "Press " 'face 'shadow)
+                (propertize "ESC" 'face 'daedalus-header-button)
+                (propertize " to clear filter." 'face 'shadow)
+                "\n"))
+    (insert "  " (propertize "No active agents" 'face 'daedalus-empty) "\n\n")
+    (insert "  "
+            (propertize "Press " 'face 'shadow)
+            (propertize "n" 'face 'daedalus-header-button)
+            (propertize " to start a new session" 'face 'shadow)
+            "\n")
+    (insert "  "
+            (propertize "in a Projectile project." 'face 'shadow)
+            "\n"))
   (ignore width))
 
 (defun daedalus--render ()
   "Render the Daedalus sidebar contents in the current buffer."
   (let* ((inhibit-read-only t)
-         (entries (daedalus--collect-entries))
-         (recent (daedalus--collect-recent-entries entries))
+         (filtering (and daedalus--filter (not (string-empty-p daedalus--filter))))
+         (all-entries (daedalus--collect-entries))
+         (all-recent (daedalus--collect-recent-entries all-entries t))
+         (entries (daedalus--filter-entries all-entries daedalus--filter))
+         (matching-recent (daedalus--filter-entries all-recent daedalus--filter))
+         (recent-total (length matching-recent))
+         (recent (if (and (integerp daedalus-recent-limit)
+                          (> daedalus-recent-limit 0))
+                     (seq-take matching-recent daedalus-recent-limit)
+                   matching-recent))
          (width (daedalus--content-width))
          (prev-key (or (get-text-property (point) 'daedalus-key)
                        daedalus--selected-key))
@@ -1250,9 +1329,10 @@ to an interactive session picker or creating a blank session."
          (idx 0)
          (target-pos nil))
     (erase-buffer)
-    (daedalus--insert-header (length entries) width)
+    (daedalus--insert-header (length entries) width (length all-entries))
     (if (null entries)
-        (daedalus--insert-empty width)
+        (unless (and filtering recent)
+          (daedalus--insert-empty width filtering))
       (dolist (entry entries)
         (let ((block-start (point)))
           (daedalus--insert-block entry width idx)
@@ -1262,8 +1342,8 @@ to an interactive session picker or creating a blank session."
             (setq target-pos block-start)))
         (setq idx (1+ idx))))
     (when recent
-      (daedalus--insert-recent-header (length recent) width)
-      (unless daedalus--recent-collapsed
+      (daedalus--insert-recent-header recent-total width filtering)
+      (when (or filtering (not daedalus--recent-collapsed))
         (dolist (entry recent)
           (let ((block-start (point)))
             (daedalus--insert-recent-block entry width idx)
@@ -1692,6 +1772,39 @@ reverts to the default agent name."
   (daedalus--refresh-now)
   (message "Daedalus sort: %s" (daedalus--sort-label)))
 
+(defun daedalus-filter ()
+  "Interactively filter active and inactive sessions in the Daedalus sidebar.
+Updates the sidebar live as you type.  Submit an empty string to clear,
+or press `C-g' to cancel and restore the previous filter."
+  (interactive)
+  (let* ((orig daedalus--filter)
+         (accepted nil)
+         (on-change
+          (lambda (&rest _)
+            (let* ((raw (minibuffer-contents-no-properties))
+                   (trimmed (string-trim raw)))
+              (setq daedalus--filter (unless (string-empty-p trimmed) trimmed))
+              (daedalus--refresh-now)))))
+    (unwind-protect
+        (let ((result
+               (minibuffer-with-setup-hook
+                   (lambda ()
+                     (add-hook 'after-change-functions on-change nil t))
+                 (read-string "Filter sessions: " orig))))
+          (let ((trimmed (string-trim result)))
+            (setq daedalus--filter (unless (string-empty-p trimmed) trimmed)
+                  accepted t)))
+      (unless accepted
+        (setq daedalus--filter orig))
+      (daedalus--refresh-now))))
+
+(defun daedalus-clear-filter ()
+  "Clear the active Daedalus sidebar filter, if any."
+  (interactive)
+  (when daedalus--filter
+    (setq daedalus--filter nil)
+    (daedalus--refresh-now)))
+
 (defun daedalus-refresh ()
   "Manually refresh the Daedalus sidebar."
   (interactive)
@@ -1712,6 +1825,8 @@ reverts to the default agent name."
     (define-key map (kbd "d") #'daedalus-kill-agent)
     (define-key map (kbd "n") #'daedalus/new)
     (define-key map (kbd "s") #'daedalus-cycle-sort)
+    (define-key map (kbd "/") #'daedalus-filter)
+    (define-key map (kbd "<escape>") #'daedalus-clear-filter)
     (define-key map (kbd "TAB") #'daedalus-toggle-recent)
     (define-key map (kbd "<tab>") #'daedalus-toggle-recent)
     (define-key map (kbd "g r") #'daedalus-refresh)
