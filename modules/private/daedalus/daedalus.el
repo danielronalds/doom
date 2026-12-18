@@ -82,7 +82,7 @@ Treemacs uses slot 0, so a different slot keeps Daedalus independent."
   :type 'file
   :group 'daedalus)
 
-(defcustom daedalus-recent-limit 5
+(defcustom daedalus-recent-limit 10
   "Maximum number of inactive recent sessions shown in the Recent section."
   :type 'integer
   :group 'daedalus)
@@ -217,7 +217,7 @@ Supported symbols:
     clean-up)
   "`agent-shell-subscribe-to' events that trigger a sidebar refresh.")
 
-(defvar daedalus--sort-order 'created
+(defvar daedalus--sort-order 'project
   "Current sort order for blocks: `created', `status', or `project'.")
 
 (defvar daedalus--creation-seq 0
