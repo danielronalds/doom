@@ -9,7 +9,8 @@
 
 ;;(setq doom-theme 'doom-one)
 ;;(setq doom-theme 'doom-tokyo-night)
-(setq doom-theme 'doom-gruvbox)
+;;(setq doom-theme 'doom-gruvbox)
+(setq doom-theme 'doom-nord)
 ;;(setq doom-theme 'catppuccin)
 ;;(setq catppuccin-flavor 'frappe)
 
@@ -144,12 +145,12 @@
         :desc "Harpoon file 4" "4" #'harpoon-go-to-4
         :desc "Harpoon file 5" "5" #'harpoon-go-to-5
         (:prefix ("j" . "jump")
-         :desc "Add file to Harpoon" "a" #'harpoon-add-file
-         :desc "Harpoon menu" "m" #'harpoon-quick-menu-hydra
-         :desc "Edit Harpoon list" "f" #'harpoon-toggle-file
-         :desc "Clear Harpoon list" "c" #'harpoon-clear
-         :desc "Next Harpoon file" "n" #'harpoon-go-to-next
-         :desc "Previous Harpoon file" "p" #'harpoon-go-to-prev)))
+                 :desc "Add file to Harpoon" "a" #'harpoon-add-file
+                 :desc "Harpoon menu" "m" #'harpoon-quick-menu-hydra
+                 :desc "Edit Harpoon list" "f" #'harpoon-toggle-file
+                 :desc "Clear Harpoon list" "c" #'harpoon-clear
+                 :desc "Next Harpoon file" "n" #'harpoon-go-to-next
+                 :desc "Previous Harpoon file" "p" #'harpoon-go-to-prev)))
 
 ;;  _____                 ___  ___          _
 ;; |  _  |                |  \/  |         | |
