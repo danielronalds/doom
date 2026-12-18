@@ -34,6 +34,7 @@
     nodes {
       ... on Issue {
         number title url bodyHTML updatedAt
+        status { name }
         repository { nameWithOwner }
         labels(first: 10) { nodes { name } }
       }
@@ -114,9 +115,35 @@ CALLBACK is called with (OK OUTPUT ERRORS) when the process exits."
         :url (alist-get 'url node)
         :html (alist-get 'bodyHTML node)
         :repo (alist-get 'nameWithOwner (alist-get 'repository node))
+        :status (alist-get 'name (alist-get 'status node))
         :labels (mapcar (lambda (label) (alist-get 'name label))
                         (alist-get 'nodes (alist-get 'labels node)))
         :updated (date-to-time (alist-get 'updatedAt node))))
+
+(defconst github-dashboard--status-order
+  '("In progress" "In review" "Todo" "Backlog")
+  "Issue statuses in display order; other statuses sort after these.")
+
+(defun github-dashboard--status-rank (issue)
+  "Return the sort rank of the status of ISSUE."
+  (or (cl-position (plist-get issue :status) github-dashboard--status-order
+                   :test #'equal)
+      (length github-dashboard--status-order)))
+
+(defun github-dashboard--sort-issues (issues)
+  "Return ISSUES sorted by status, keeping the existing order within a status."
+  (cl-stable-sort (copy-sequence issues) #'<
+                  :key #'github-dashboard--status-rank))
+
+(defun github-dashboard--status-cell (status)
+  "Return a propertized cell for the issue status STATUS."
+  (pcase status
+    ("In progress" (propertize status 'face 'warning))
+    ("In review" (propertize status 'face 'font-lock-keyword-face))
+    ("Done" (propertize status 'face 'success))
+    ((or "Not planned" "Duplicate") (propertize status 'face 'shadow))
+    ((pred stringp) status)
+    (_ "-")))
 
 (defun github-dashboard--decode (output)
   "Parse the JSON OUTPUT of the dashboard query into a plist of PRs and issues."
@@ -130,8 +157,9 @@ CALLBACK is called with (OK OUTPUT ERRORS) when the process exits."
                        (github-dashboard--nodes (alist-get 'prs data)))
           :reviews (mapcar #'github-dashboard--parse-pr
                            (github-dashboard--nodes (alist-get 'reviews data)))
-          :issues (mapcar #'github-dashboard--parse-issue
-                          (github-dashboard--nodes (alist-get 'issues data))))))
+          :issues (github-dashboard--sort-issues
+                   (mapcar #'github-dashboard--parse-issue
+                           (github-dashboard--nodes (alist-get 'issues data)))))))
 
 ;;; Formatting
 
@@ -191,6 +219,7 @@ CALLBACK is called with (OK OUTPUT ERRORS) when the process exits."
           (list (number-to-string (plist-get issue :number))
                 (github-dashboard--title (plist-get issue :title) nil)
                 (plist-get issue :repo)
+                (github-dashboard--status-cell (plist-get issue :status))
                 (if labels (string-join labels ", ") "-")
                 (github-dashboard--ago (plist-get issue :updated))))))
 
@@ -208,6 +237,7 @@ CALLBACK is called with (OK OUTPUT ERRORS) when the process exits."
   '(("ID" . font-lock-constant-face)
     ("Title" . nil)
     ("Repository" . font-lock-type-face)
+    ("Status" . nil)
     ("Labels" . font-lock-builtin-face)
     ("Updated" . font-lock-comment-face))
   "Columns of the issue table as (HEADER . FACE) pairs.")
