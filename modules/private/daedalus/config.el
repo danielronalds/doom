@@ -45,6 +45,10 @@
 ;; prefix keymap created by `:private agent-shell'.
 (add-hook! 'doom-after-modules-config-hook
   (map! :leader
-        :desc "Toggle Daedalus sidebar" "a d" #'daedalus/toggle
-        :desc "New agent in project" "a n" #'daedalus/new
-        :desc "Restore saved agent session" "a R" #'daedalus/restore))
+        (:prefix ("a d" . "daedalus")
+         :desc "Toggle sidebar" "o" #'daedalus/toggle
+         :desc "New agent in project" "n" #'daedalus/new
+         :desc "Cycle sort order" "s" #'daedalus-cycle-sort
+         :desc "Rename session" "r" #'daedalus/rename
+         :desc "Next agent" "j" #'daedalus/next-agent
+         :desc "Previous agent" "k" #'daedalus/previous-agent)))

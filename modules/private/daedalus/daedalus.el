@@ -2167,5 +2167,59 @@ Returns the created `agent-shell' buffer."
       (when entry
         (daedalus--resume-recent-entry entry (derived-mode-p 'daedalus-mode))))))
 
+;;; Global Navigation & Rename
+
+(defun daedalus--cycle-agent (step)
+  "Switch to the active agent STEP positions away from the current one.
+Order follows the sidebar sort.  Starts from the current agent buffer, else
+the last selected one."
+  (let* ((bufs (delq nil (mapcar (lambda (e) (plist-get e :buffer))
+                                 (daedalus--collect-entries))))
+         (cur (or (daedalus--shell-buffer-for (current-buffer))
+                  daedalus--last-agent-buffer))
+         (idx (and cur (seq-position bufs cur #'eq))))
+    (unless bufs (user-error "No active agent sessions"))
+    (let* ((n (length bufs))
+           (target (nth (if idx
+                            (mod (+ idx step) n)
+                          (if (> step 0) 0 (1- n)))
+                        bufs)))
+      (when (daedalus--clear-attention-flags target)
+        (daedalus--schedule-refresh))
+      (setq daedalus--last-agent-buffer target)
+      (select-window (daedalus--pick-main-window target))
+      (switch-to-buffer target)
+      (daedalus--select-buffer-block target))))
+
+;;;###autoload
+(defun daedalus/next-agent ()
+  "Switch to the next active agent session."
+  (interactive)
+  (daedalus--cycle-agent 1))
+
+;;;###autoload
+(defun daedalus/previous-agent ()
+  "Switch to the previous active agent session."
+  (interactive)
+  (daedalus--cycle-agent -1))
+
+;;;###autoload
+(defun daedalus/rename ()
+  "Rename the current agent session, or the block at point in the sidebar."
+  (interactive)
+  (if (derived-mode-p 'daedalus-mode)
+      (daedalus-rename-session)
+    (let* ((buf (or (daedalus--shell-buffer-for (current-buffer))
+                    (user-error "Not in an agent-shell buffer")))
+           (current (or (daedalus--nickname-for-buffer buf) ""))
+           (prompt (if daedalus-require-session-name
+                       "Session name: "
+                     "Nickname (empty to clear): "))
+           (nick (daedalus--read-session-name prompt current)))
+      (daedalus--persist-buffer-nickname buf nick)
+      (daedalus--apply-buffer-name buf nick)
+      (daedalus--refresh-now)
+      (message (if nick "Renamed session to %s" "Cleared session nickname") nick))))
+
 (provide 'daedalus)
 ;;; daedalus.el ends here

@@ -2,13 +2,15 @@
 
 A Treemacs-style left sidebar for monitoring and jumping between active =agent-shell= sessions across Projectile projects.
 
-* Commands
+* Leader Keybindings (=SPC a d=)
 
-- =daedalus/open= :: Open the sidebar in the current workspace and focus it.
-- =daedalus/close= :: Close the sidebar in the current workspace.
-- =daedalus/toggle= :: Toggle the sidebar in the current workspace (=SPC a d=).
-- =daedalus/new= :: Prompt for a Projectile project and agent config to launch a new session (=SPC a n=).
-- =daedalus/restore= :: Search and resume any inactive saved session from history (=SPC a R=).
+| Key       | Action                                                          |
+|-----------+-----------------------------------------------------------------|
+| =o=       | Toggle the sidebar (=daedalus/toggle=)                          |
+| =n=       | Start a new session in a Projectile project (=daedalus/new=)    |
+| =s=       | Cycle sidebar sort order                                        |
+| =r=       | Rename the current session (or block at point in the sidebar)   |
+| =j= / =k= | Switch to the next / previous active agent (follows sort order) |
 
 * Sidebar Keybindings
 
@@ -25,5 +27,6 @@ A Treemacs-style left sidebar for monitoring and jumping between active =agent-s
 | =d=           | Kill active =agent-shell= buffer, or forget a Recent session             |
 | =n=           | Start a new =agent-shell= session (=daedalus/new=)                       |
 | =s=           | Cycle block sort order (=created= → =status= → =project=)                |
+| =/=           | Live-filter active and inactive sessions (=ESC= to clear)                |
 | =TAB=         | Collapse or expand the Recent sessions section                           |
 | =gr=          | Manually refresh the sidebar                                             |
