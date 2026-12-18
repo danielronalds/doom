@@ -20,6 +20,9 @@
 (declare-function agent-shell-select-config "agent-shell")
 (declare-function agent-shell--resolved-agent-configs "agent-shell")
 (declare-function agent-shell--start "agent-shell")
+(declare-function agent-shell--current-shell "agent-shell")
+(declare-function agent-shell-cwd "agent-shell-project")
+(declare-function agent-shell--new-shell-cwd "agent-shell-project")
 (declare-function agent-shell--display-buffer "agent-shell")
 (declare-function agent-shell--config-icon "agent-shell")
 (declare-function agent-shell--format-buffer-name "agent-shell")
@@ -48,6 +51,7 @@
 (defvar agent-shell-mode-hook)
 (defvar agent-shell-show-config-icons)
 (defvar agent-shell-prefer-viewport-interaction)
+(defvar project-current-directory-override)
 (defvar persp-mode)
 
 ;;; Customization & Faces
@@ -81,6 +85,13 @@ Treemacs uses slot 0, so a different slot keeps Daedalus independent."
 (defcustom daedalus-recent-limit 5
   "Maximum number of inactive recent sessions shown in the Recent section."
   :type 'integer
+  :group 'daedalus)
+
+(defcustom daedalus-require-session-name t
+  "When non-nil, require a non-empty name for new and renamed sessions.
+Interactive session creation prompts until a non-empty name is given;
+programmatic callers must supply one via `daedalus-start'."
+  :type 'boolean
   :group 'daedalus)
 
 (defcustom daedalus-auto-restore t
@@ -255,6 +266,9 @@ Each entry has the form (SESSION-ID . ALIST), loaded from
 
 (defvar daedalus--refresh-timer nil
   "Debounce timer for coalescing rapid `agent-shell' event bursts.")
+
+(defvar daedalus--pending-session-name nil
+  "Dynamic binding carrying a pre-validated session name into `agent-shell--start'.")
 
 (defvar-local daedalus--block-overlay nil
   "Overlay highlighting the entire currently selected block.")
@@ -851,6 +865,94 @@ as the active window before switching workspaces (which otherwise causes
   "Ensure `*Daedalus*' is not the selected window when leaving a workspace."
   (daedalus--focus-main-window))
 
+(defun daedalus--read-session-name (prompt &optional initial)
+  "Read a trimmed session name with PROMPT and optional INITIAL input.
+When `daedalus-require-session-name' is non-nil, reprompt until non-empty.
+Returns a non-empty string, or nil if empty input is permitted."
+  (if (not daedalus-require-session-name)
+      (let ((input (string-trim (read-string prompt initial))))
+        (unless (string-empty-p input) input))
+    (let ((name nil)
+          (current initial))
+      (while (null name)
+        (let ((input (string-trim (read-string prompt current))))
+          (if (not (string-empty-p input))
+              (setq name input)
+            (setq current nil)
+            (message "Session name cannot be empty")
+            (sit-for 0.8))))
+      name)))
+
+(defun daedalus--interactive-call-p ()
+  "Return non-nil when running inside an interactive Emacs command.
+Returns nil during batch runs and `emacsclient -e' evaluations."
+  (and (not noninteractive)
+       (not (bound-and-true-p server-eval-args-left))
+       this-command))
+
+(defun daedalus--resolve-start-cwd (cwd)
+  "Determine the effective working directory for an `agent-shell--start' call."
+  (or cwd
+      (ignore-errors
+        (if (bound-and-true-p project-current-directory-override)
+            (and (fboundp 'agent-shell--new-shell-cwd)
+                 (agent-shell--new-shell-cwd))
+          (and (fboundp 'agent-shell-cwd)
+               (agent-shell-cwd))))
+      default-directory))
+
+(defun daedalus--directory-in-project-p (dir)
+  "Return non-nil if DIR belongs to a Projectile project."
+  (and dir
+       (file-directory-p dir)
+       (fboundp 'projectile-project-root)
+       (ignore-errors (projectile-project-root dir))
+       t))
+
+(defun daedalus--around-agent-shell-start (orig-fn &rest args)
+  "Enforce session naming for new Projectile-backed `agent-shell' sessions."
+  (let* ((session-id (plist-get args :session-id))
+         (cwd (daedalus--resolve-start-cwd (plist-get args :cwd)))
+         (needs-name (and daedalus-require-session-name
+                          (null session-id)
+                          (daedalus--directory-in-project-p cwd)))
+         (pending (and (stringp daedalus--pending-session-name)
+                       (let ((s (string-trim daedalus--pending-session-name)))
+                         (unless (string-empty-p s) s))))
+         (name
+          (cond
+           ((not needs-name) pending)
+           (pending pending)
+           ((daedalus--interactive-call-p)
+            (let* ((config (plist-get args :config))
+                   (agent-name (or (and config (map-elt config :buffer-name)) "agent"))
+                   (proj-name (or (ignore-errors (projectile-project-name cwd))
+                                  (file-name-nondirectory
+                                   (directory-file-name (expand-file-name cwd))))))
+              (daedalus--read-session-name
+               (format "Session name (%s @ %s): " agent-name proj-name))))
+           (t
+            (user-error
+             "Daedalus: new sessions require a name; call (daedalus-start :name \"...\" :cwd %S :agent 'claude-code)"
+             (expand-file-name cwd))))))
+    (let ((shell-buffer (apply orig-fn args)))
+      (when (and name (buffer-live-p shell-buffer))
+        (puthash shell-buffer name daedalus--buffer-nicknames)
+        (daedalus--apply-buffer-name shell-buffer name)
+        (daedalus--ensure-subscribed shell-buffer)
+        (daedalus--schedule-refresh))
+      shell-buffer)))
+
+(defun daedalus--around-agent-shell-restart (orig-fn &rest args)
+  "Preserve the current session's Daedalus nickname across `agent-shell-restart'."
+  (let* ((shell-buffer (and (fboundp 'agent-shell--current-shell)
+                            (ignore-errors (agent-shell--current-shell))))
+         (existing-nick (and shell-buffer
+                             (daedalus--nickname-for-buffer shell-buffer)))
+         (daedalus--pending-session-name
+          (or daedalus--pending-session-name existing-nick)))
+    (apply orig-fn args)))
+
 (defun daedalus--around-resume-by-id (orig-fn &rest args)
   "Abort silently when a Daedalus auto-restored session fails to resume.
 Prevents `agent-shell--initiate-session-resume-by-id' from falling back
@@ -876,7 +978,7 @@ to an interactive session picker or creating a blank session."
       (apply orig-fn args))))
 
 (defun daedalus--attach-hooks ()
-  "Register hooks on `agent-shell-mode-hook' and subscribe to existing buffers."
+  "Register hooks, advice, and subscribe to existing `agent-shell' buffers."
   (add-hook 'agent-shell-mode-hook #'daedalus--on-agent-shell-mode)
   (add-hook 'window-buffer-change-functions #'daedalus--on-window-change)
   (add-hook 'window-configuration-change-hook #'daedalus--on-window-change)
@@ -884,6 +986,10 @@ to an interactive session picker or creating a blank session."
   (add-hook 'kill-emacs-hook #'daedalus--on-kill-emacs)
   (when (boundp 'persp-before-deactivate-functions)
     (add-hook 'persp-before-deactivate-functions #'daedalus--before-persp-deactivate))
+  (when (fboundp 'agent-shell--start)
+    (advice-add 'agent-shell--start :around #'daedalus--around-agent-shell-start))
+  (when (fboundp 'agent-shell-restart)
+    (advice-add 'agent-shell-restart :around #'daedalus--around-agent-shell-restart))
   (when (fboundp 'agent-shell--initiate-session-resume-by-id)
     (advice-add 'agent-shell--initiate-session-resume-by-id
                 :around #'daedalus--around-resume-by-id))
@@ -1352,6 +1458,22 @@ Unless NO-PROMPT is non-nil, prompt interactively if no match is found."
             (agent-shell-select-config :prompt "Resume with agent: "))
           (user-error "No agent config selected")))))
 
+(defun daedalus--show-new-shell (shell-buffer &optional from-sidebar)
+  "Display SHELL-BUFFER according to where the command was invoked.
+From the sidebar (FROM-SIDEBAR), use the main pane.  From an `agent-shell'
+buffer, replace it in the selected window.  Otherwise use `agent-shell''s
+display action."
+  (cond
+   (from-sidebar
+    (select-window (daedalus--pick-main-window shell-buffer))
+    (switch-to-buffer shell-buffer))
+   ((daedalus--shell-buffer-for (current-buffer))
+    (switch-to-buffer shell-buffer))
+   ((and (bound-and-true-p agent-shell-prefer-viewport-interaction)
+         (fboundp 'agent-shell-viewport--show-buffer))
+    (agent-shell-viewport--show-buffer :shell-buffer shell-buffer))
+   (t (agent-shell--display-buffer shell-buffer))))
+
 (defun daedalus--resume-recent-entry (entry &optional from-sidebar)
   "Resume the inactive recent session described by ENTRY.
 When FROM-SIDEBAR is non-nil (or called from `daedalus-mode'), display the
@@ -1379,14 +1501,7 @@ resumed buffer in the main pane; otherwise use `agent-shell''s display action."
       (daedalus--ensure-subscribed shell-buffer)
       (daedalus--refresh-now)
       (daedalus--select-buffer-block shell-buffer)
-      (if in-sidebar
-          (let ((win (daedalus--pick-main-window shell-buffer)))
-            (select-window win)
-            (switch-to-buffer shell-buffer))
-        (if (and (bound-and-true-p agent-shell-prefer-viewport-interaction)
-                 (fboundp 'agent-shell-viewport--show-buffer))
-            (agent-shell-viewport--show-buffer :shell-buffer shell-buffer)
-          (agent-shell--display-buffer shell-buffer)))
+      (daedalus--show-new-shell shell-buffer in-sidebar)
       shell-buffer)))
 
 (defun daedalus-open-agent ()
@@ -1451,19 +1566,19 @@ If no workspace exists for that project, create it and open Magit."
         (dired root)))))
 
 (defun daedalus-rename-session ()
-  "Set or clear a persisted nickname for the selected block's session.
-Submit an empty string to revert to the default agent name."
+  "Set a persisted nickname for the selected block's session.
+When `daedalus-require-session-name' is nil, submitting an empty string
+reverts to the default agent name."
   (interactive)
   (let* ((entry (daedalus--entry-at-point))
          (current (or (plist-get entry :nickname) ""))
-         (agent (plist-get entry :agent-name)))
+         (agent (plist-get entry :agent-name))
+         (prompt (if daedalus-require-session-name
+                     (format "Name for %s: " agent)
+                   (format "Nickname for %s (empty to clear): " agent))))
     (if (eq (plist-get entry :kind) 'recent)
         (let* ((sid (plist-get entry :session-id))
-               (input (string-trim
-                       (read-string
-                        (format "Nickname for %s (empty to clear): " agent)
-                        current)))
-               (nick (unless (string-empty-p input) input)))
+               (nick (daedalus--read-session-name prompt current)))
           (daedalus--load-session-store)
           (when-let* ((rec (copy-alist (cdr (assoc sid daedalus--session-store)))))
             (if nick
@@ -1479,11 +1594,7 @@ Submit an empty string to revert to the default agent name."
         (unless (buffer-live-p buf)
           (daedalus-refresh)
           (user-error "That agent-shell buffer is no longer alive"))
-        (let* ((input (string-trim
-                       (read-string
-                        (format "Nickname for %s (empty to clear): " agent)
-                        current)))
-               (nick (unless (string-empty-p input) input)))
+        (let ((nick (daedalus--read-session-name prompt current)))
           (daedalus--persist-buffer-nickname buf nick)
           (daedalus--apply-buffer-name buf nick)
           (daedalus--refresh-now)
@@ -1820,8 +1931,52 @@ Returns the created `agent-shell' buffer, or nil if skipped."
     (daedalus/open)))
 
 ;;;###autoload
+(cl-defun daedalus-start (&key name cwd agent config display from-sidebar)
+  "Programmatically start a named `agent-shell' session tracked by Daedalus.
+
+NAME must be a non-empty string when `daedalus-require-session-name' is non-nil.
+CWD is the working directory (defaults to `default-directory').
+AGENT is an agent identifier symbol/string (e.g. `claude-code', `pi'), or pass
+a resolved CONFIG alist directly.
+When DISPLAY is non-nil, display the new buffer (respecting FROM-SIDEBAR).
+Returns the created `agent-shell' buffer."
+  (require 'agent-shell)
+  (let* ((trimmed (and (stringp name) (string-trim name)))
+         (valid-name (and trimmed (not (string-empty-p trimmed)) trimmed)))
+    (when (and daedalus-require-session-name (null valid-name))
+      (user-error "Daedalus: :name must be a non-empty string"))
+    (let* ((dir (file-name-as-directory (expand-file-name (or cwd default-directory))))
+           (_ (unless (file-directory-p dir)
+                (user-error "Directory does not exist: %s" dir)))
+           (resolved-config
+            (cond
+             (config config)
+             (agent (daedalus--resolve-agent-config agent t))
+             (t (user-error "Daedalus: :agent or :config is required")))))
+      (daedalus--attach-hooks)
+      (let* ((default-directory dir)
+             (daedalus--pending-session-name valid-name)
+             (shell-buffer
+              (agent-shell--start
+               :config resolved-config
+               :cwd dir
+               :session-strategy 'new
+               :new-session t
+               :no-focus t)))
+        (when valid-name
+          (puthash shell-buffer valid-name daedalus--buffer-nicknames)
+          (daedalus--apply-buffer-name shell-buffer valid-name))
+        (setq daedalus--last-agent-buffer shell-buffer)
+        (daedalus--ensure-subscribed shell-buffer)
+        (daedalus--refresh-now)
+        (daedalus--select-buffer-block shell-buffer)
+        (when display
+          (daedalus--show-new-shell shell-buffer from-sidebar))
+        shell-buffer))))
+
+;;;###autoload
 (defun daedalus/new ()
-  "Start a new `agent-shell' session by picking a Projectile project and agent."
+  "Start a new `agent-shell' session for a Projectile project, agent, and name."
   (interactive)
   (require 'projectile)
   (require 'agent-shell)
@@ -1829,33 +1984,20 @@ Returns the created `agent-shell' buffer, or nil if skipped."
          (_ (unless projects
               (user-error "No known Projectile projects")))
          (project (projectile-completing-read "Project for new agent: " projects))
-         (default-directory (expand-file-name project))
+         (dir (expand-file-name project))
+         (proj-name (projectile-project-name dir))
          (config (or (agent-shell-select-config
-                      :prompt (format "Start agent in %s: "
-                                      (projectile-project-name default-directory)))
-                     (user-error "No agent config selected"))))
-    (daedalus--attach-hooks)
-    (let ((shell-buffer
-           (agent-shell--start
-            :config config
-            :session-strategy 'new
-            :new-session t
-            :no-focus t)))
-      (setq daedalus--last-agent-buffer shell-buffer)
-      (daedalus--ensure-subscribed shell-buffer)
-      (daedalus--refresh-now)
-      (daedalus--select-buffer-block shell-buffer)
-      ;; Open the newly created agent-shell buffer in the main pane when invoked
-      ;; from Daedalus, or use agent-shell's display action otherwise.
-      (if (derived-mode-p 'daedalus-mode)
-          (let ((win (daedalus--pick-main-window shell-buffer)))
-            (select-window win)
-            (switch-to-buffer shell-buffer))
-        (if (and (bound-and-true-p agent-shell-prefer-viewport-interaction)
-                 (fboundp 'agent-shell-viewport--show-buffer))
-            (agent-shell-viewport--show-buffer :shell-buffer shell-buffer)
-          (agent-shell--display-buffer shell-buffer)))
-      shell-buffer)))
+                      :prompt (format "Start agent in %s: " proj-name))
+                     (user-error "No agent config selected")))
+         (agent-name (or (map-elt config :buffer-name) "agent"))
+         (name (when daedalus-require-session-name
+                 (daedalus--read-session-name
+                  (format "Session name (%s @ %s): " agent-name proj-name)))))
+    (daedalus-start :name name
+                    :cwd dir
+                    :config config
+                    :display t
+                    :from-sidebar (derived-mode-p 'daedalus-mode))))
 
 ;;;###autoload
 (defun daedalus/restore ()
