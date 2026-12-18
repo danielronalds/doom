@@ -45,6 +45,7 @@
 (declare-function vi-tilde-fringe-mode "vi-tilde-fringe")
 
 (defvar agent-shell--state)
+(defvar agent-shell-mode-hook)
 (defvar agent-shell-show-config-icons)
 (defvar agent-shell-prefer-viewport-interaction)
 (defvar persp-mode)
@@ -82,11 +83,18 @@ Treemacs uses slot 0, so a different slot keeps Daedalus independent."
   :type 'integer
   :group 'daedalus)
 
+(defcustom daedalus-auto-restore t
+  "When non-nil, lazily restore previously active sessions on first open.
+Sessions marked active in `daedalus-state-file' are resumed in the
+background the first time `daedalus/open' is invoked in an Emacs session."
+  :type 'boolean
+  :group 'daedalus)
+
 (defcustom daedalus-sort-modes '(created status project)
   "Sort orders cycled by `daedalus-cycle-sort'.
 Supported symbols:
 - `created': order in which sessions were first seen
-- `status': blocked first, then busy, then ready
+- `status': blocked, interrupted, unread, busy, then ready
 - `project': alphabetical by Projectile project name"
   :type '(repeat (choice (const :tag "Creation order" created)
                          (const :tag "Status priority" status)
@@ -136,6 +144,11 @@ Supported symbols:
 (defface daedalus-status-blocked
   '((t :inherit error :weight bold))
   "Face for the `blocked' status dot and label."
+  :group 'daedalus)
+
+(defface daedalus-status-interrupted
+  '((t :inherit error))
+  "Face for the `interrupted' status dot and label (busy/blocked on exit)."
   :group 'daedalus)
 
 (defface daedalus-status-unread
@@ -213,11 +226,26 @@ Each entry has the form (SESSION-ID . ALIST), loaded from
 (defvar daedalus--session-store-loaded nil
   "Non-nil once `daedalus--session-store' has been loaded from disk.")
 
+(defvar daedalus--session-store-mtime nil
+  "Modification time of `daedalus-state-file' when last loaded or saved.")
+
 (defvar daedalus--buffer-nicknames (make-hash-table :test 'eq :weakness 'key)
   "Weak table mapping `agent-shell' buffers to their active nicknames.")
 
 (defvar daedalus--unread-buffers (make-hash-table :test 'eq :weakness 'key)
   "Weak set of `agent-shell' buffers that finished a turn while unfocused.")
+
+(defvar daedalus--interrupted-buffers (make-hash-table :test 'eq :weakness 'key)
+  "Weak set of `agent-shell' buffers that were busy/blocked across a restart.")
+
+(defvar daedalus--auto-restore-buffers (make-hash-table :test 'eq :weakness 'key)
+  "Weak set of `agent-shell' buffers currently being auto-restored.")
+
+(defvar daedalus--restored-once nil
+  "Non-nil once lazy session restoration has run in this Emacs session.")
+
+(defvar daedalus--exiting nil
+  "Non-nil during `kill-emacs-hook' so live sessions remain marked active.")
 
 (defvar daedalus--recent-collapsed nil
   "When non-nil, collapse the Recent sessions section in the sidebar.")
@@ -257,18 +285,30 @@ Each entry has the form (SESSION-ID . ALIST), loaded from
          parsed)
         result))))
 
-(defun daedalus--load-session-store ()
-  "Load persisted session records from `daedalus-state-file' once."
-  (unless daedalus--session-store-loaded
-    (setq daedalus--session-store-loaded t)
-    (when (file-readable-p daedalus-state-file)
-      (condition-case err
-          (with-temp-buffer
-            (insert-file-contents daedalus-state-file)
-            (when-let* ((parsed (daedalus--json-read-buffer)))
-              (setq daedalus--session-store parsed)))
-        (error
-         (message "Daedalus: failed to read %s: %S" daedalus-state-file err)))))
+(defun daedalus--state-file-mtime ()
+  "Return the modification time of `daedalus-state-file', or nil."
+  (when-let* ((attrs (file-attributes daedalus-state-file)))
+    (file-attribute-modification-time attrs)))
+
+(defun daedalus--load-session-store (&optional force)
+  "Load persisted session records from `daedalus-state-file'.
+Reloads from disk when FORCE is non-nil or when the file has changed on
+disk since it was last loaded/saved (e.g. by another Emacs instance)."
+  (let ((disk-mtime (daedalus--state-file-mtime)))
+    (when (or force
+              (not daedalus--session-store-loaded)
+              (and disk-mtime
+                   (not (equal disk-mtime daedalus--session-store-mtime))))
+      (setq daedalus--session-store-loaded t)
+      (when (file-readable-p daedalus-state-file)
+        (condition-case err
+            (with-temp-buffer
+              (insert-file-contents daedalus-state-file)
+              (when-let* ((parsed (daedalus--json-read-buffer)))
+                (setq daedalus--session-store parsed
+                      daedalus--session-store-mtime disk-mtime)))
+          (error
+           (message "Daedalus: failed to read %s: %S" daedalus-state-file err))))))
   daedalus--session-store)
 
 (defun daedalus--save-session-store ()
@@ -285,7 +325,8 @@ Each entry has the form (SESSION-ID . ALIST), loaded from
                 (insert (json-encode (or daedalus--session-store
                                          (make-hash-table :test 'equal)))
                         "\n")))
-            (rename-file tmp daedalus-state-file t))
+            (rename-file tmp daedalus-state-file t)
+            (setq daedalus--session-store-mtime (daedalus--state-file-mtime)))
         (when (file-exists-p tmp)
           (delete-file tmp))))))
 
@@ -333,10 +374,54 @@ Each entry has the form (SESSION-ID . ALIST), loaded from
               (shell-maker-set-buffer-name buffer target)
             (rename-buffer target t)))))))
 
-(defun daedalus--record-session (buffer &optional nickname-override)
-  "Record BUFFER's metadata in `daedalus--session-store' and persist to disk.
+(defun daedalus--buffer-status (buffer)
+  "Return the Daedalus status symbol for live `agent-shell' BUFFER."
+  (let ((raw-status (if (fboundp 'agent-shell-status)
+                        (agent-shell-status :shell-buffer buffer)
+                      'ready)))
+    (cond
+     ((and (eq raw-status 'ready)
+           (gethash buffer daedalus--interrupted-buffers))
+      'interrupted)
+     ((and (eq raw-status 'ready)
+           (gethash buffer daedalus--unread-buffers))
+      'unread)
+     (t raw-status))))
+
+(defun daedalus--clear-attention-flags (buffer)
+  "Clear transient `unread' and `interrupted' flags on BUFFER.
+Return non-nil if any flag was cleared."
+  (let ((had-unread (gethash buffer daedalus--unread-buffers))
+        (had-interrupted (gethash buffer daedalus--interrupted-buffers)))
+    (when had-unread
+      (remhash buffer daedalus--unread-buffers))
+    (when had-interrupted
+      (remhash buffer daedalus--interrupted-buffers))
+    (when (or had-unread had-interrupted)
+      (daedalus--record-session buffer)
+      t)))
+
+(defun daedalus--mark-session-inactive (session-id &optional no-save)
+  "Mark SESSION-ID inactive in `daedalus--session-store'.
+Unless NO-SAVE is non-nil, persist the updated store to disk."
+  (when session-id
+    (daedalus--load-session-store)
+    (when-let* ((existing (copy-alist (cdr (assoc session-id daedalus--session-store)))))
+      (let ((changed nil))
+        (dolist (key '("active" "active_order" "status"))
+          (when (assoc key existing)
+            (setq existing (assoc-delete-all key existing #'string=))
+            (setq changed t)))
+        (when changed
+          (setf (alist-get session-id daedalus--session-store nil nil #'string=) existing)
+          (unless no-save
+            (daedalus--save-session-store)))))))
+
+(defun daedalus--record-session (buffer &optional nickname-override no-save)
+  "Record BUFFER's metadata and active state in `daedalus--session-store'.
 When NICKNAME-OVERRIDE is non-nil, it may be a string to set the nickname
-or the symbol `clear' to remove any saved nickname."
+or the symbol `clear' to remove any saved nickname.
+When NO-SAVE is non-nil, update in memory without writing to disk."
   (when-let* ((sid (daedalus--buffer-session-id buffer))
               (proj (daedalus--buffer-project-info buffer)))
     (daedalus--load-session-store)
@@ -351,6 +436,8 @@ or the symbol `clear' to remove any saved nickname."
                                  (ignore-errors (agent-shell-get-model-name state)))
                             (and state (map-nested-elt state '(:session :model-id)))))
              (model (daedalus--format-model-name raw-model))
+             (status-name (symbol-name (daedalus--buffer-status buffer)))
+             (order (daedalus--ensure-creation-index buffer))
              (existing (copy-alist (or (cdr (assoc sid daedalus--session-store)) nil)))
              (now (format-time-string "%Y-%m-%dT%H:%M:%SZ" nil t))
              (changed nil))
@@ -372,21 +459,54 @@ or the symbol `clear' to remove any saved nickname."
                                    (symbol-name identifier)
                                  identifier)))
           (put-field "agent_name" agent-name)
-          (put-field "model" model))
+          (put-field "model" model)
+          (put-field "active" t)
+          (put-field "active_order" order)
+          (put-field "status" status-name))
         (when (or changed (null (assoc sid daedalus--session-store)))
           (setf (alist-get "updated_at" existing nil nil #'string=) now)
           (setf (alist-get sid daedalus--session-store nil nil #'string=) existing)
-          (daedalus--save-session-store))))))
+          (unless no-save
+            (daedalus--save-session-store)))))))
 
-(defun daedalus--touch-session (buffer)
-  "Update `updated_at' on BUFFER's persisted session record."
+(defun daedalus--touch-session (buffer &optional inactive)
+  "Update `updated_at' on BUFFER's persisted session record.
+When INACTIVE is non-nil, also clear its active session markers."
   (when-let* ((sid (daedalus--buffer-session-id buffer)))
-    (daedalus--record-session buffer)
+    (daedalus--record-session buffer nil t)
     (when-let* ((existing (copy-alist (cdr (assoc sid daedalus--session-store)))))
+      (when inactive
+        (dolist (key '("active" "active_order" "status"))
+          (setq existing (assoc-delete-all key existing #'string=))))
       (setf (alist-get "updated_at" existing nil nil #'string=)
             (format-time-string "%Y-%m-%dT%H:%M:%SZ" nil t))
       (setf (alist-get sid daedalus--session-store nil nil #'string=) existing)
       (daedalus--save-session-store))))
+
+(defun daedalus--on-kill-emacs ()
+  "Snapshot all live Projectile-backed `agent-shell' sessions before exit."
+  (setq daedalus--exiting t)
+  (when (fboundp 'agent-shell-buffers)
+    (let ((live-sids nil))
+      (dolist (buf (agent-shell-buffers))
+        (when (and (buffer-live-p buf)
+                   (daedalus--buffer-project-info buf))
+          (when-let* ((sid (daedalus--buffer-session-id buf)))
+            (push sid live-sids)
+            (daedalus--record-session buf nil t))))
+      (when (and daedalus--session-store-loaded
+                 (or live-sids daedalus--restored-once))
+        ;; Only clear stale `active' entries if lazy restore already ran;
+        ;; otherwise Emacs exited before opening Daedalus and previously
+        ;; active sessions should remain preserved for the next launch.
+        (when (or daedalus--restored-once (not daedalus-auto-restore))
+          (dolist (pair daedalus--session-store)
+            (let ((sid (car pair))
+                  (rec (cdr pair)))
+              (when (and (cdr (assoc "active" rec))
+                         (not (member sid live-sids)))
+                (daedalus--mark-session-inactive sid t)))))
+        (daedalus--save-session-store)))))
 
 (defun daedalus--persist-buffer-nickname (buffer nickname)
   "Persist NICKNAME (or clear it when nil) for BUFFER's ACP session."
@@ -511,13 +631,7 @@ Unless UNLIMITED is non-nil, cap the result at `daedalus-recent-limit'."
                                  (ignore-errors (agent-shell-get-model-name state)))
                             (and state (map-nested-elt state '(:session :model-id)))))
              (model (daedalus--format-model-name raw-model))
-             (raw-status (if (fboundp 'agent-shell-status)
-                             (agent-shell-status :shell-buffer buffer)
-                           'ready))
-             (status (if (and (eq raw-status 'ready)
-                              (gethash buffer daedalus--unread-buffers))
-                         'unread
-                       raw-status))
+             (status (daedalus--buffer-status buffer))
              (loading (if (fboundp 'agent-shell-initialized-p)
                           (not (ignore-errors
                                  (agent-shell-initialized-p :shell-buffer buffer)))
@@ -549,11 +663,12 @@ Unless UNLIMITED is non-nil, cap the result at `daedalus-recent-limit'."
 (defun daedalus--status-rank (status)
   "Return sort priority for STATUS (lower sorts first)."
   (pcase status
-    ('blocked 0)
-    ('unread  1)
-    ('busy    2)
-    ('ready   3)
-    (_        4)))
+    ('blocked     0)
+    ('interrupted 1)
+    ('unread      2)
+    ('busy        3)
+    ('ready       4)
+    (_            5)))
 
 (defun daedalus--sort-entries (entries)
   "Return a sorted copy of ENTRIES according to `daedalus--sort-order'."
@@ -621,12 +736,18 @@ Unless UNLIMITED is non-nil, cap the result at `daedalus-recent-limit'."
                :on-event (lambda (_event)
                            (pcase ev
                              ('turn-complete
+                              (remhash shell-buffer daedalus--interrupted-buffers)
                               (unless (eq (daedalus--shell-buffer-for
                                            (window-buffer (selected-window)))
                                           shell-buffer)
                                 (puthash shell-buffer t daedalus--unread-buffers)))
                              ('input-submitted
-                              (remhash shell-buffer daedalus--unread-buffers)))
+                              (remhash shell-buffer daedalus--unread-buffers)
+                              (remhash shell-buffer daedalus--interrupted-buffers))
+                             ('init-finished
+                              (remhash shell-buffer daedalus--auto-restore-buffers))
+                             ('session-restored
+                              (remhash shell-buffer daedalus--auto-restore-buffers)))
                            (daedalus--sync-buffer-nickname shell-buffer)
                            (daedalus--schedule-refresh))))
             daedalus--relevant-events)))
@@ -637,7 +758,7 @@ Unless UNLIMITED is non-nil, cap the result at `daedalus-recent-limit'."
 (defun daedalus--on-shell-killed ()
   "Record last-seen time, unsubscribe, and refresh when an `agent-shell' dies."
   (let ((buf (current-buffer)))
-    (daedalus--touch-session buf)
+    (daedalus--touch-session buf (not daedalus--exiting))
     (when-let* ((tokens (gethash buf daedalus--subscriptions)))
       (when (fboundp 'agent-shell-unsubscribe)
         (dolist (tok tokens)
@@ -646,6 +767,8 @@ Unless UNLIMITED is non-nil, cap the result at `daedalus-recent-limit'."
     (remhash buf daedalus--creation-order)
     (remhash buf daedalus--buffer-nicknames)
     (remhash buf daedalus--unread-buffers)
+    (remhash buf daedalus--interrupted-buffers)
+    (remhash buf daedalus--auto-restore-buffers)
     ;; Defer slightly so `buffer-live-p' reflects the kill during refresh.
     (run-at-time 0.01 nil #'daedalus--schedule-refresh)))
 
@@ -689,8 +812,7 @@ Unless UNLIMITED is non-nil, cap the result at `daedalus-recent-limit'."
       (cond
        ((when-let* ((shell-buf (daedalus--shell-buffer-for buf)))
           (setq daedalus--last-agent-buffer shell-buf)
-          (when (gethash shell-buf daedalus--unread-buffers)
-            (remhash shell-buf daedalus--unread-buffers)
+          (when (daedalus--clear-attention-flags shell-buf)
             (daedalus--schedule-refresh))
           t))
        ((eq buf (get-buffer daedalus--buffer-name))
@@ -729,14 +851,42 @@ as the active window before switching workspaces (which otherwise causes
   "Ensure `*Daedalus*' is not the selected window when leaving a workspace."
   (daedalus--focus-main-window))
 
+(defun daedalus--around-resume-by-id (orig-fn &rest args)
+  "Abort silently when a Daedalus auto-restored session fails to resume.
+Prevents `agent-shell--initiate-session-resume-by-id' from falling back
+to an interactive session picker or creating a blank session."
+  (let ((shell-buffer (plist-get args :shell-buffer))
+        (sid (plist-get args :session-id))
+        (on-failure (plist-get args :on-failure)))
+    (if (and (null on-failure)
+             shell-buffer
+             (gethash shell-buffer daedalus--auto-restore-buffers))
+        (let ((label (or (daedalus--nickname-for-buffer shell-buffer) sid)))
+          (apply orig-fn
+                 (append
+                  (list :on-failure
+                        (lambda ()
+                          (remhash shell-buffer daedalus--auto-restore-buffers)
+                          (daedalus--mark-session-inactive sid)
+                          (message "Daedalus: could not restore session %s; skipping" label)
+                          (when (buffer-live-p shell-buffer)
+                            (let ((kill-buffer-query-functions nil))
+                              (kill-buffer shell-buffer)))))
+                  args)))
+      (apply orig-fn args))))
+
 (defun daedalus--attach-hooks ()
   "Register hooks on `agent-shell-mode-hook' and subscribe to existing buffers."
   (add-hook 'agent-shell-mode-hook #'daedalus--on-agent-shell-mode)
   (add-hook 'window-buffer-change-functions #'daedalus--on-window-change)
   (add-hook 'window-configuration-change-hook #'daedalus--on-window-change)
   (add-hook 'window-selection-change-functions #'daedalus--on-window-selection-change)
+  (add-hook 'kill-emacs-hook #'daedalus--on-kill-emacs)
   (when (boundp 'persp-before-deactivate-functions)
     (add-hook 'persp-before-deactivate-functions #'daedalus--before-persp-deactivate))
+  (when (fboundp 'agent-shell--initiate-session-resume-by-id)
+    (advice-add 'agent-shell--initiate-session-resume-by-id
+                :around #'daedalus--around-resume-by-id))
   (when (fboundp 'agent-shell-buffers)
     (dolist (buf (agent-shell-buffers))
       (daedalus--ensure-subscribed buf))))
@@ -753,10 +903,11 @@ as the active window before switching workspaces (which otherwise causes
 (defun daedalus--status-meta (status)
   "Return (LABEL FACE) for STATUS."
   (pcase status
-    ('blocked (list "blocked" 'daedalus-status-blocked))
-    ('unread  (list "unread"  'daedalus-status-unread))
-    ('busy    (list "busy"    'daedalus-status-busy))
-    (_        (list "ready"   'daedalus-status-ready))))
+    ('blocked     (list "blocked"     'daedalus-status-blocked))
+    ('interrupted (list "interrupted" 'daedalus-status-interrupted))
+    ('unread      (list "unread"      'daedalus-status-unread))
+    ('busy        (list "busy"        'daedalus-status-busy))
+    (_            (list "ready"       'daedalus-status-ready))))
 
 (defun daedalus--sort-label ()
   "Return a short human-readable label for `daedalus--sort-order'."
@@ -1179,19 +1330,27 @@ that window.  Otherwise use the next non-side window (splitting if none exists).
                       (window-list (selected-frame) 'no-minibuf sidebar))
             (split-window-right)))))
 
-(defun daedalus--resolve-agent-config (agent-id)
-  "Return the resolved `agent-shell' config matching AGENT-ID, or prompt."
+(defun daedalus--resolve-agent-config (agent-id &optional no-prompt)
+  "Return the resolved `agent-shell' config matching AGENT-ID.
+AGENT-ID may be a config alist (with `:identifier'), a symbol, or a string.
+Unless NO-PROMPT is non-nil, prompt interactively if no match is found."
   (require 'agent-shell)
-  (let* ((sym (and agent-id
-                   (if (symbolp agent-id) agent-id (intern agent-id))))
-         (configs (when (fboundp 'agent-shell--resolved-agent-configs)
-                    (agent-shell--resolved-agent-configs)))
-         (matched (and sym
-                       (seq-find (lambda (c) (eq (map-elt c :identifier) sym))
-                                 configs))))
-    (or matched
-        (agent-shell-select-config :prompt "Resume with agent: ")
-        (user-error "No agent config selected"))))
+  (if (and (listp agent-id) (map-elt agent-id :identifier))
+      agent-id
+    (let* ((sym (and agent-id
+                     (if (symbolp agent-id) agent-id (intern agent-id))))
+           (configs (when (fboundp 'agent-shell--resolved-agent-configs)
+                      (agent-shell--resolved-agent-configs)))
+           (matched (and sym
+                         (seq-find (lambda (c) (eq (map-elt c :identifier) sym))
+                                   configs))))
+      (or matched
+          (if no-prompt
+              (user-error "Unknown agent config: %S (available: %S)"
+                          agent-id
+                          (mapcar (lambda (c) (map-elt c :identifier)) configs))
+            (agent-shell-select-config :prompt "Resume with agent: "))
+          (user-error "No agent config selected")))))
 
 (defun daedalus--resume-recent-entry (entry &optional from-sidebar)
   "Resume the inactive recent session described by ENTRY.
@@ -1240,8 +1399,7 @@ resumed buffer in the main pane; otherwise use `agent-shell''s display action."
         (unless (buffer-live-p buf)
           (daedalus-refresh)
           (user-error "That agent-shell buffer is no longer alive"))
-        (when (gethash buf daedalus--unread-buffers)
-          (remhash buf daedalus--unread-buffers)
+        (when (daedalus--clear-attention-flags buf)
           (daedalus--schedule-refresh))
         (let ((win (daedalus--pick-main-window buf)))
           (select-window win)
@@ -1405,6 +1563,7 @@ Submit an empty string to revert to the default agent name."
       (if (gethash buf daedalus--unread-buffers)
           (remhash buf daedalus--unread-buffers)
         (puthash buf t daedalus--unread-buffers))
+      (daedalus--record-session buf)
       (daedalus--refresh-now))))
 
 (defun daedalus-toggle-recent ()
@@ -1537,11 +1696,93 @@ Submit an empty string to revert to the default agent name."
         (daedalus-mode)))
     buf))
 
+(defun daedalus--restore-saved-entry (sid rec)
+  "Resume persisted active session SID with record REC in the background.
+Returns the created `agent-shell' buffer, or nil if skipped."
+  (let* ((root (cdr (assoc "project_root" rec)))
+         (nick (cdr (assoc "nickname" rec)))
+         (agent (cdr (assoc "agent" rec)))
+         (saved-status (cdr (assoc "status" rec)))
+         (label (or nick (cdr (assoc "agent_name" rec)) sid)))
+    (cond
+     ((not (and root (file-directory-p root)))
+      (daedalus--mark-session-inactive sid)
+      (message "Daedalus: skipping %s (project directory missing: %s)" label root)
+      nil)
+     (t
+      (condition-case err
+          (let* ((config (daedalus--resolve-agent-config agent t))
+                 (default-directory (expand-file-name root))
+                 (shell-buffer
+                  (let ((agent-shell-mode-hook
+                         (cons (lambda ()
+                                 (puthash (current-buffer) t
+                                          daedalus--auto-restore-buffers))
+                               agent-shell-mode-hook)))
+                    (agent-shell--start
+                     :config config
+                     :cwd default-directory
+                     :session-id sid
+                     :new-session t
+                     :no-focus t))))
+            (when (buffer-live-p shell-buffer)
+              (puthash shell-buffer t daedalus--auto-restore-buffers)
+              (when (and nick (not (string-empty-p nick)))
+                (puthash shell-buffer nick daedalus--buffer-nicknames)
+                (daedalus--apply-buffer-name shell-buffer nick))
+              (pcase saved-status
+                ("unread"
+                 (puthash shell-buffer t daedalus--unread-buffers))
+                ((or "busy" "blocked" "interrupted")
+                 (puthash shell-buffer t daedalus--interrupted-buffers)))
+              (daedalus--ensure-subscribed shell-buffer)
+              (daedalus--record-session shell-buffer)
+              shell-buffer))
+        (error
+         (daedalus--mark-session-inactive sid)
+         (message "Daedalus: could not restore %s: %s"
+                  label (error-message-string err))
+         nil))))))
+
+(defun daedalus--maybe-restore-active-sessions ()
+  "Lazily restore previously active sessions once per Emacs session."
+  (when (and daedalus-auto-restore (not daedalus--restored-once))
+    (setq daedalus--restored-once t)
+    (daedalus--load-session-store)
+    (let* ((live-sids (when (fboundp 'agent-shell-buffers)
+                        (delq nil (mapcar #'daedalus--buffer-session-id
+                                          (agent-shell-buffers)))))
+           (to-restore nil))
+      (dolist (pair daedalus--session-store)
+        (let ((sid (car pair))
+              (rec (cdr pair)))
+          (when (and sid
+                     (cdr (assoc "active" rec))
+                     (not (member sid live-sids)))
+            (push pair to-restore))))
+      (when to-restore
+        (require 'agent-shell)
+        (daedalus--attach-hooks)
+        (setq to-restore
+              (cl-sort to-restore
+                       (lambda (a b)
+                         (let ((oa (cdr (assoc "active_order" (cdr a))))
+                               (ob (cdr (assoc "active_order" (cdr b)))))
+                           (cond
+                            ((and (numberp oa) (numberp ob) (/= oa ob)) (< oa ob))
+                            ((numberp oa) t)
+                            ((numberp ob) nil)
+                            (t (string< (or (cdr (assoc "updated_at" (cdr a))) "")
+                                        (or (cdr (assoc "updated_at" (cdr b))) ""))))))))
+        (dolist (pair to-restore)
+          (daedalus--restore-saved-entry (car pair) (cdr pair)))))))
+
 ;;;###autoload
 (defun daedalus/open ()
   "Open the Daedalus sidebar in the current workspace and focus it."
   (interactive)
   (daedalus--attach-hooks)
+  (daedalus--maybe-restore-active-sessions)
   (when-let* ((cur-shell (daedalus--shell-buffer-for (current-buffer))))
     (setq daedalus--last-agent-buffer cur-shell))
   (let* ((buf (daedalus--get-or-create-buffer))
